@@ -5,10 +5,26 @@ import streamlit as st
 
 st.set_page_config(page_title="AI Receptionist Admin", layout="wide")
 
-API_URL = os.environ.get("API_URL", "http://localhost:8000/api/v1").rstrip("/")
+
+def _config(name: str, default: str = "") -> str:
+    """Read config from the environment, falling back to Streamlit secrets.
+
+    Streamlit Community Cloud exposes app config via .streamlit/secrets.toml
+    (st.secrets), NOT os.environ, so a secrets fallback is required there.
+    """
+    value = os.environ.get(name, "")
+    if value:
+        return value
+    try:
+        return str(st.secrets.get(name, default) or default)
+    except Exception:  # noqa: BLE001 - missing secrets file is normal outside Streamlit Cloud
+        return default
+
+
+API_URL = _config("API_URL", "http://localhost:8000/api/v1").rstrip("/")
 if not API_URL.endswith("/api/v1"):
     API_URL = f"{API_URL}/api/v1"
-API_KEY = os.environ.get("RECEPTIONIST_API_KEY", "")
+API_KEY = _config("RECEPTIONIST_API_KEY", "")
 
 
 def _headers(tenant: str | None = None) -> dict:
@@ -33,6 +49,12 @@ def api_get(path: str, params: dict | None = None, tenant: str | None = None):
             return []
         return resp.json() if resp.status_code == 200 else []
     except Exception:  # noqa: BLE001 - surface connection errors as empty UI state
+        if not st.session_state.get("_api_down_warned"):
+            st.session_state["_api_down_warned"] = True
+            st.warning(
+                f"Could not reach the API at {API_URL}. "
+                "Set API_URL (and RECEPTIONIST_API_KEY) in the environment or Streamlit secrets."
+            )
         return []
 
 
