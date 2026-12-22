@@ -6,7 +6,7 @@ from functools import wraps
 from typing import Any
 
 import structlog
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from receptionist.agent.state import Message, ReceptionistState, TimeSlot
 from receptionist.db.models import (
@@ -18,15 +18,16 @@ from receptionist.db.models import (
     Customer,
     Service,
     Staff,
-    TenantSetting,
 )
 from receptionist.db.models import (
     Message as MessageModel,
 )
 from receptionist.db.tenant import clear_current_tenant, set_current_tenant
+from receptionist.llm.classifier import normalize_message
 from receptionist.llm.intent import IntentClassifier
+from receptionist.services.tenant_config import load_tenant_config
 from receptionist.tools.registry import ToolContext, ToolResult, get_tool
-from receptionist.utils.datetime_utils import parse_relative_date, parse_time_of_day
+from receptionist.utils.datetime_utils import local_now, parse_relative_date, parse_time_of_day
 from receptionist.utils.pii import redact_pii
 
 logger = structlog.get_logger()
@@ -39,6 +40,69 @@ ACTIONABLE_INTENTS = {
 
 SERVICE_ENTITY_PATTERN = r"\b(cleaning|checkup|filling|root canal|implant|consultation)\b"
 APPOINTMENT_ID_PATTERN = r"\b(apt_[a-z0-9]+)\b"
+COMPLETED_ACTION_PATTERN = re.compile(
+    r"^Your .*(appointment is confirmed for|has been cancelled|has been rescheduled to)", re.DOTALL
+)
+
+EMERGENCY_PATTERN = re.compile(
+    r"chest pain|heart attack|\bstroke\b|severe bleeding|bleeding (heavily|badly)|"
+    r"(can't|cannot|can not|cant) breathe|\bchoking\b|overdos|suicid|\bunconscious\b|"
+    r"\bemergency\b|\b911\b"
+)
+
+
+def _open_user_messages(history: list[Message]) -> list[str]:
+    """User messages of the current request, newest first.
+
+    Stops at the last completed booking, cancellation or reschedule, so its date,
+    time and service never leak into the next request.
+    """
+    messages: list[str] = []
+    for msg in reversed(history):
+        if msg.role == "assistant" and COMPLETED_ACTION_PATTERN.match(msg.content):
+            break
+        if msg.role == "user":
+            messages.append(msg.content)
+    return messages
+
+
+def _continues_request(intent: str, entities: dict[str, Any], history: list[Message]) -> bool:
+    if not entities:
+        return False
+    if intent == "unknown":
+        return True
+    last_reply = next((m.content for m in reversed(history) if m.role == "assistant"), "")
+    if "?" not in last_reply:
+        return False
+    if intent == "general_conversation":
+        return True
+    # "my email is ..." reads as a contact question, but we just asked for it.
+    return intent == "business_info" and bool(entities.get("email") or entities.get("phone"))
+
+
+def _match_named_service(services: list[Service], texts: list[str]) -> Service | None:
+    """Find a service the tenant really offers by its full name, newest message first."""
+    by_length = sorted(services, key=lambda s: len(s.name), reverse=True)
+    for text in texts:
+        lowered = text.lower()
+        for service in by_length:
+            if re.search(rf"(?<!\w){re.escape(service.name.lower())}(?!\w)", lowered):
+                return service
+    return None
+
+
+def _match_phone(customers: list[Customer], phone: str) -> Customer | None:
+    """Match on the whole number, or its last 10 digits when a country code differs."""
+    digits = re.sub(r"\D", "", phone)
+    matches = []
+    for customer in customers:
+        stored = re.sub(r"\D", "", customer.phone or "")
+        if stored and (
+            stored == digits
+            or (len(digits) >= 10 and len(stored) >= 10 and stored[-10:] == digits[-10:])
+        ):
+            matches.append(customer)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _session_factory():
@@ -97,7 +161,7 @@ async def load_session(state: ReceptionistState, db_session: Any = None) -> Rece
     msg_rows = (await db_session.execute(
         select(MessageModel)
         .where(MessageModel.conversation_id == state.conversation_id)
-        .order_by(MessageModel.created_at.desc())
+        .order_by(MessageModel.created_at.desc(), MessageModel.id.desc())
         .limit(20)
     )).scalars().all()
     state.conversation_history = [
@@ -113,19 +177,11 @@ async def load_tenant_context(state: ReceptionistState, db_session: Any = None) 
     state.current_node = "LOAD_TENANT_CONTEXT"
     set_current_tenant(state.tenant_id)
 
-    settings_result = await db_session.execute(
-        select(TenantSetting).where(TenantSetting.tenant_id == state.tenant_id)
-    )
-    settings = settings_result.scalars().all()
-    config = {s.key: s.value for s in settings}
-    state.tenant_config = config
-    state.timezone = config.get("timezone", "UTC")
-    state.enabled_tools = config.get("enabled_tools", "").split(",") if config.get("enabled_tools") else []
-    state.business_rules = {
-        "min_cancellation_hours": int(config.get("min_cancellation_hours", "24")),
-        "max_booking_horizon_days": int(config.get("max_booking_horizon_days", "90")),
-        "buffer_minutes": int(config.get("buffer_minutes", "0")),
-    }
+    config = await load_tenant_config(db_session, state.tenant_id)
+    state.tenant_config = config.values
+    state.timezone = config.timezone
+    state.enabled_tools = config.enabled_tools
+    state.business_rules = config.business_rules
 
     return state
 
@@ -137,13 +193,11 @@ async def intent_classifier(state: ReceptionistState, db_session: Any = None) ->
     confidence = result.confidence
     entities = dict(result.entities)
 
-    # Multi-turn continuation: a short reply ("3 pm", "tomorrow") that does not
-    # classify on its own inherits the intent of the last real user request.
-    if intent == "unknown" and entities:
-        for msg in reversed(state.conversation_history):
-            if msg.role != "user":
-                continue
-            prev = classifier.classify(msg.content)
+    # Multi-turn continuation: a short reply ("3 pm", "tomorrow", "yes, my email is ...")
+    # that answers our question inherits the intent of the request it belongs to.
+    if _continues_request(intent, entities, state.conversation_history):
+        for content in _open_user_messages(state.conversation_history):
+            prev = classifier.classify(content)
             if prev.intent in ACTIONABLE_INTENTS:
                 intent = prev.intent
                 confidence = 0.6
@@ -175,19 +229,17 @@ def _normalize_date(raw: str, tz: str) -> str | None:
 def _normalize_time(raw: str) -> str | None:
     if not raw:
         return None
-    if re.search(r"\b\d{1,2}:\d{2}\b", raw) or re.search(r"\b(am|pm)\b", raw.lower()):
-        return parse_time_of_day(raw)
-    if re.search(r"\b(morning|afternoon|evening|noon|midday|midnight)\b", raw.lower()):
-        return parse_time_of_day(raw)
-    return None
+    # A bare number is too ambiguous to act on: it could be a party size or a day.
+    if re.fullmatch(r"\s*\d{1,2}\s*", raw):
+        return None
+    return parse_time_of_day(raw)
 
 
 @with_session
 async def entity_extraction(state: ReceptionistState, db_session: Any = None) -> ReceptionistState:
     state.current_node = "ENTITY_EXTRACTION"
     entities = dict(state.extracted_entities or {})
-    user_messages = [m.content for m in state.conversation_history if m.role == "user"]
-    user_messages.reverse()
+    user_messages = _open_user_messages(state.conversation_history)
 
     # --- date resolution -------------------------------------------------
     raw_date = entities.get("date")
@@ -225,17 +277,18 @@ async def entity_extraction(state: ReceptionistState, db_session: Any = None) ->
             if m:
                 raw_service = m.group(1)
                 break
+    active_services = (await db_session.execute(
+        select(Service).where(Service.tenant_id == state.tenant_id, Service.is_active == True)
+    )).scalars().all()
+    named = None if state.selected_service else _match_named_service(
+        active_services, [state.current_message] + ([] if entities.get("service_name") else user_messages)
+    )
+    if named:
+        raw_service = named.id
     if raw_service:
-        svc = (await db_session.execute(
-            select(Service).where(Service.tenant_id == state.tenant_id, Service.id == raw_service)
-        )).scalar_one_or_none()
+        rows = active_services
+        svc = next((s for s in rows if s.id == raw_service), None)
         if not svc:
-            rows = (await db_session.execute(
-                select(Service).where(
-                    Service.tenant_id == state.tenant_id,
-                    Service.is_active == True,
-                )
-            )).scalars().all()
             lowered = raw_service.lower().strip()
             svc = next((s for s in rows if s.name.lower() == lowered), None)
             if svc is None:
@@ -297,18 +350,14 @@ async def entity_extraction(state: ReceptionistState, db_session: Any = None) ->
             customer = (await db_session.execute(
                 select(Customer).where(
                     Customer.tenant_id == state.tenant_id,
-                    Customer.email.ilike(email_entity),
+                    func.lower(Customer.email) == email_entity.lower(),
                 )
-            )).scalar_one_or_none()
+            )).scalars().first()
         if not customer and phone_entity:
-            digits = re.sub(r"\D", "", phone_entity)
             rows = (await db_session.execute(
                 select(Customer).where(Customer.tenant_id == state.tenant_id)
             )).scalars().all()
-            customer = next(
-                (c for c in rows if c.phone and re.sub(r"\D", "", c.phone).endswith(digits[-7:])),
-                None,
-            )
+            customer = _match_phone(rows, phone_entity)
         if customer:
             state.customer_id = customer.id
             entities["customer_name"] = f"{customer.first_name} {customer.last_name}".strip()
@@ -333,7 +382,7 @@ async def entity_extraction(state: ReceptionistState, db_session: Any = None) ->
                 }
 
         if not state.appointment_id and state.customer_id:
-            now = datetime.now(UTC)
+            now = local_now(state.timezone)
             upcoming = (await db_session.execute(
                 select(Appointment).where(
                     Appointment.tenant_id == state.tenant_id,
@@ -412,13 +461,8 @@ async def entity_extraction(state: ReceptionistState, db_session: Any = None) ->
 async def safety_check(state: ReceptionistState, db_session: Any = None) -> ReceptionistState:
     state.current_node = "SAFETY_CHECK"
 
-    emergency_keywords = [
-        "chest pain", "heart attack", "stroke", "severe bleeding",
-        "can't breathe", "choking", "overdose", "suicide", "unconscious",
-        "emergency", "911",
-    ]
-    msg_lower = state.current_message.lower()
-    if state.intent == "emergency" or any(kw in msg_lower for kw in emergency_keywords):
+    msg_lower = normalize_message(state.current_message)
+    if state.intent == "emergency" or EMERGENCY_PATTERN.search(msg_lower):
         state.emergency_detected = True
         state.human_handoff_required = True
         logger.warning("emergency_detected", tenant_id=state.tenant_id)
@@ -450,6 +494,7 @@ async def dispatch_tool(state: ReceptionistState, db_session: Any) -> Receptioni
         db_session=db_session,
         enabled_tools=state.enabled_tools,
         run_id=state.agent_run_id,
+        business_rules=state.business_rules,
     )
 
     tool_name: str | None = None
@@ -500,6 +545,7 @@ async def dispatch_tool(state: ReceptionistState, db_session: Any) -> Receptioni
             args = CancelBookingArgs(
                 appointment_id=state.appointment_id,
                 customer_id=state.customer_id,
+                timezone=state.timezone,
                 idempotency_key=state.idempotency_key,
             )
     elif intent == "reschedule":
@@ -511,7 +557,7 @@ async def dispatch_tool(state: ReceptionistState, db_session: Any) -> Receptioni
                 appointment_id=state.appointment_id,
                 customer_id=state.customer_id,
                 new_date=state.requested_date,
-                new_time=state.requested_time or "10:00",
+                new_time=state.requested_time,
                 timezone=state.timezone,
                 idempotency_key=state.idempotency_key,
             )
@@ -617,7 +663,7 @@ async def emergency_handler(state: ReceptionistState, db_session: Any = None) ->
     )
     args = CreateHandoffArgs(
         reason="Emergency detected in conversation",
-        priority="high",
+        priority="urgent",
         customer_id=state.customer_id,
     )
     await create_handoff(args, ctx)
@@ -720,6 +766,12 @@ def _format_tool_success(state: ReceptionistState, tr: dict) -> str:
             lines.append(f"Email: {data['email']}")
         if data.get("address"):
             lines.append(f"Address: {data['address']}")
+        if data.get("hours"):
+            lines.append("Opening hours:")
+            lines.extend(
+                f"- {h['day']}: {_friendly_time(h['start_time'])} to {_friendly_time(h['end_time'])}"
+                for h in data["hours"]
+            )
         return "\n".join(lines)
 
     if tool == "search_faq":

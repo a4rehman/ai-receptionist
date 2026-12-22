@@ -1,4 +1,5 @@
 import uuid
+from datetime import date as date_type
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy import select
@@ -8,6 +9,7 @@ from receptionist.agent.state import ReceptionistState
 from receptionist.api.schemas import (
     AgentEventResponse,
     AgentRunResponse,
+    AnalyticsResponse,
     AppointmentResponse,
     AvailabilityResponse,
     ChatRequest,
@@ -23,14 +25,20 @@ from receptionist.db.models import (
     AgentEvent,
     AgentRun,
     Appointment,
+    AppointmentStatus,
+    Conversation,
     Customer,
+    HandoffStatus,
     HumanHandoff,
     Service,
     Staff,
     Tenant,
 )
 from receptionist.db.tenant import clear_current_tenant, set_current_tenant
+from receptionist.services.analytics import AnalyticsService
 from receptionist.services.availability import AvailabilityService
+from receptionist.services.tenant_config import load_tenant_config
+from receptionist.utils.datetime_utils import is_valid_timezone
 
 router = APIRouter(prefix="/api/v1")
 
@@ -45,6 +53,15 @@ async def get_tenant_id(
     if x_tenant_id and x_tenant_id != tenant_id:
         raise HTTPException(status_code=403, detail="X-Tenant-ID does not match API key")
     return tenant_id
+
+
+
+async def _require_customer(session, tenant_id: str, customer_id: str) -> None:
+    found = (await session.execute(
+        select(Customer.id).where(Customer.id == customer_id, Customer.tenant_id == tenant_id)
+    )).scalar_one_or_none()
+    if found is None:
+        raise HTTPException(status_code=404, detail="Customer not found")
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -71,6 +88,8 @@ async def chat(payload: ChatRequest, tenant_id: str = Depends(get_tenant_id)):
             )
             if tenant_result.scalar_one_or_none() is None:
                 raise HTTPException(status_code=404, detail="Unknown tenant")
+            if payload.customer_id:
+                await _require_customer(session, tenant_id, payload.customer_id)
 
         result = await receptionist_graph.ainvoke(
             state.model_dump(),
@@ -81,7 +100,7 @@ async def chat(payload: ChatRequest, tenant_id: str = Depends(get_tenant_id)):
 
     return ChatResponse(
         conversation_id=result.get("conversation_id") or conversation_id,
-        response=result.get("response", "I'm sorry, I couldn't process that request."),
+        response=result.get("response") or "I'm sorry, I couldn't process that request.",
         status=result.get("execution_status", "completed"),
         intent=result.get("intent"),
         available_actions=[],
@@ -92,7 +111,7 @@ async def chat(payload: ChatRequest, tenant_id: str = Depends(get_tenant_id)):
 async def list_appointments(
     tenant_id: str = Depends(get_tenant_id),
     customer_id: str | None = None,
-    status: str | None = None,
+    status: AppointmentStatus | None = None,
 ):
     set_current_tenant(tenant_id)
     try:
@@ -142,19 +161,22 @@ async def get_appointment(appointment_id: str, tenant_id: str = Depends(get_tena
 async def get_availability(
     tenant_id: str = Depends(get_tenant_id),
     service_id: str = Query(...),
-    date: str = Query(...),
+    date: date_type = Query(...),  # noqa: B008
     staff_id: str | None = None,
-    timezone: str = "UTC",
+    timezone: str | None = Query(None, description="Defaults to the tenant's timezone"),
 ):
+    if timezone and not is_valid_timezone(timezone):
+        raise HTTPException(status_code=422, detail="Unknown timezone")
     set_current_tenant(tenant_id)
     try:
         async with db_engine.async_session_factory() as session:
             service = AvailabilityService(session)
-            from datetime import date as date_type
-            target_date = date_type.fromisoformat(date)
+            config = await load_tenant_config(session, tenant_id)
             slots = await service.get_available_slots(
                 tenant_id=tenant_id, service_id=service_id,
-                target_date=target_date, staff_id=staff_id, timezone=timezone,
+                target_date=date, staff_id=staff_id, timezone=timezone or config.timezone,
+                buffer_minutes=config.business_rules["buffer_minutes"],
+                max_horizon_days=config.business_rules["max_booking_horizon_days"],
             )
             return AvailabilityResponse(slots=slots)
     finally:
@@ -228,6 +250,15 @@ async def create_handoff(payload: HandoffRequest, tenant_id: str = Depends(get_t
     set_current_tenant(tenant_id)
     try:
         async with db_engine.async_session_factory() as session:
+            conversation = (await session.execute(
+                select(Conversation.id).where(
+                    Conversation.id == payload.conversation_id, Conversation.tenant_id == tenant_id
+                )
+            )).scalar_one_or_none()
+            if conversation is None:
+                raise HTTPException(status_code=404, detail="Conversation not found")
+            if payload.customer_id:
+                await _require_customer(session, tenant_id, payload.customer_id)
             handoff = HumanHandoff(
                 id=f"ho_{uuid.uuid4().hex[:12]}",
                 tenant_id=tenant_id,
@@ -235,11 +266,13 @@ async def create_handoff(payload: HandoffRequest, tenant_id: str = Depends(get_t
                 customer_id=payload.customer_id,
                 reason=payload.reason,
                 priority=payload.priority,
-                status="open",
+                status=HandoffStatus.OPEN,
             )
             session.add(handoff)
             await session.commit()
-            return HandoffResponse(id=handoff.id, status=handoff.status, priority=handoff.priority)
+            return HandoffResponse(
+                id=handoff.id, status=handoff.status.value, priority=handoff.priority.value
+            )
     finally:
         clear_current_tenant()
 
@@ -291,3 +324,12 @@ async def list_agent_events(
             ]
     finally:
         clear_current_tenant()
+
+
+@router.get("/analytics", response_model=AnalyticsResponse)
+async def get_analytics(
+    tenant_id: str = Depends(get_tenant_id),
+    days: int = Query(30, ge=1, le=365),
+):
+    async with db_engine.async_session_factory() as session:
+        return await AnalyticsService(session).get_dashboard_metrics(tenant_id, days)

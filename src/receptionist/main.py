@@ -1,3 +1,4 @@
+import structlog
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
@@ -13,6 +14,7 @@ from receptionist.logging_config import setup_logging
 
 setup_logging()
 _settings = get_settings()
+logger = structlog.get_logger()
 
 app = FastAPI(
     title="100Solutionz AI Receptionist",
@@ -48,8 +50,9 @@ async def health_database(user: dict = Depends(get_current_user)):  # noqa: B008
         async with db_engine.async_session_factory() as session:
             await session.execute(text("SELECT 1"))
         return {"status": "healthy", "database": "connected"}
-    except Exception as e:  # noqa: BLE001 - health probe reports any driver error
-        return {"status": "unhealthy", "database": str(e)}
+    except Exception:
+        logger.exception("database_health_check_failed")
+        return {"status": "unhealthy", "database": "unavailable"}
 
 
 @app.get("/health/llm")

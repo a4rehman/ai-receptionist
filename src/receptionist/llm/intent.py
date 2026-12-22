@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from typing import Any
 
 import structlog
+from pydantic import BaseModel
 
 from receptionist.llm.base import BaseLLMProvider
 from receptionist.llm.classifier import (
@@ -20,9 +21,21 @@ SYSTEM_PROMPT = (
     "You classify a single customer message for an appointment-booking assistant. "
     "Respond only with the given schema. Choose exactly one intent from this list:\n"
     + "\n".join(f"- {intent}" for intent in sorted(ALLOWED_INTENTS))
-    + "\nSet confidence between 0 and 1. Put any slots you can identify (date, time, "
-    "service_name, staff_name) in entities, but do not invent values."
+    + "\nSet confidence between 0 and 1. Fill date, time, service_name and staff_name only "
+    "when the message states them, in the customer's own words; otherwise use null."
 )
+
+
+
+class LLMIntent(BaseModel):
+    """What the LLM fills in. Every key is listed: strict JSON schemas reject open-ended dicts."""
+
+    intent: str
+    confidence: float
+    date: str | None
+    time: str | None
+    service_name: str | None
+    staff_name: str | None
 
 
 class IntentClassifier:
@@ -71,7 +84,7 @@ class IntentClassifier:
         try:
             result = await provider.structured_complete(
                 self._build_messages(message, history),
-                ClassificationResult,
+                LLMIntent,
                 temperature=0.0,
             )
         except Exception as e:  # noqa: BLE001 - fall back to rules on any provider error
@@ -84,6 +97,10 @@ class IntentClassifier:
             return rule_result
 
         merged = dict(getattr(result, "entities", None) or {})
+        for key in ("date", "time", "service_name", "staff_name"):
+            value = getattr(result, key, None)
+            if value:
+                merged[key] = value
         merged.update(rule_result.entities)
 
         llm_confidence = float(getattr(result, "confidence", 0.0) or 0.0)
@@ -112,6 +129,8 @@ class IntentClassifier:
             for m in history
             if getattr(m, "role", None) in ("user", "assistant") and getattr(m, "content", "")
         ][-4:]
+        while recent and recent[0].role == "assistant":  # a conversation must open with the user
+            recent.pop(0)
         for m in recent:
             messages.append({"role": m.role, "content": m.content})
         messages.append({"role": "user", "content": message})

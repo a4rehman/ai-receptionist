@@ -6,7 +6,7 @@ import jwt
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from receptionist.config import get_settings
+from receptionist.config import DEFAULT_SECRET_KEY, get_settings
 
 security = HTTPBearer(auto_error=False)
 
@@ -32,8 +32,12 @@ def create_access_token(data: dict, expires_delta: timedelta | None = None) -> s
 
 
 def verify_token(token: str) -> dict:
+    settings = get_settings()
+    if not settings.is_development and settings.secret_key in ("", DEFAULT_SECRET_KEY):
+        # The default key is public, so anyone could sign a token with it.
+        raise HTTPException(status_code=401, detail="Token login is disabled until SECRET_KEY is set")
     try:
-        payload = jwt.decode(token, get_settings().secret_key, algorithms=["HS256"])
+        payload = jwt.decode(token, settings.secret_key, algorithms=["HS256"])
         return payload
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token expired")

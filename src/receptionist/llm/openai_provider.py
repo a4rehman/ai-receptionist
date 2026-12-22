@@ -3,7 +3,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from receptionist.config import get_settings
-from receptionist.llm.base import BaseLLMProvider
+from receptionist.llm.base import REQUEST_TIMEOUT_SECONDS, BaseLLMProvider
 
 _settings = get_settings()
 
@@ -11,7 +11,9 @@ _settings = get_settings()
 class OpenAIProvider(BaseLLMProvider):
     def __init__(self):
         from openai import AsyncOpenAI
-        self.client = AsyncOpenAI(api_key=_settings.openai_api_key)
+        self.client = AsyncOpenAI(
+            api_key=_settings.openai_api_key, timeout=REQUEST_TIMEOUT_SECONDS, max_retries=1
+        )
         self.model = _settings.openai_model
 
     async def complete(

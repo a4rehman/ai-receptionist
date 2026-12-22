@@ -29,6 +29,9 @@ cp .env.example .env
 # Run database migrations
 alembic upgrade head
 
+# Add the demo clinic (tenant clinic_001)
+python scripts/seed_database.py
+
 # Start API
 uvicorn receptionist.main:app --reload
 
@@ -62,6 +65,7 @@ request body's `tenant_id` are optional and must match the key if present
 | POST | `/api/v1/handoff` | Create human handoff |
 | GET | `/api/v1/agent-runs` | List agent runs |
 | GET | `/api/v1/agent-events` | List agent events |
+| GET | `/api/v1/analytics` | Totals for the dashboard |
 
 ## Architecture
 

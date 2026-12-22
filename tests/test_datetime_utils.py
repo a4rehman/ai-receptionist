@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import UTC, datetime, timedelta
 
 from receptionist.utils.datetime_utils import (
     add_minutes,
@@ -12,11 +12,11 @@ from receptionist.utils.datetime_utils import (
 class TestParseRelativeDate:
     def test_today(self):
         result = parse_relative_date("today")
-        assert result == date.today()
+        assert result == datetime.now(UTC).date()
 
     def test_tomorrow(self):
         result = parse_relative_date("tomorrow")
-        assert result == date.today() + __import__("datetime").timedelta(days=1)
+        assert result == datetime.now(UTC).date() + timedelta(days=1)
 
     def test_day_of_week(self):
         result = parse_relative_date("friday")

@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class Message(BaseModel):
@@ -18,6 +18,8 @@ class TimeSlot(BaseModel):
 
 
 class ReceptionistState(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     tenant_id: str = ""
     conversation_id: str = ""
     user_id: str | None = None
@@ -62,6 +64,3 @@ class ReceptionistState(BaseModel):
 
     agent_run_id: str | None = None
     idempotency_key: str | None = None
-
-    class Config:
-        arbitrary_types_allowed = True

@@ -12,7 +12,8 @@ services:
       - API_KEYS=${API_KEYS:-}
     volumes:
       - ./src:/app/src
-    command: uvicorn receptionist.main:app --host 0.0.0.0 --port 8000 --reload
+    # Create or update the tables first; a fresh SQLite file has none.
+    command: sh -c "alembic upgrade head && uvicorn receptionist.main:app --host 0.0.0.0 --port 8000 --reload"
 
   dashboard:
     build: .

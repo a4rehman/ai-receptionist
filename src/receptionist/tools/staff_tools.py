@@ -128,8 +128,9 @@ async def get_staff_schedule(args: GetStaffScheduleArgs, ctx: ToolContext) -> To
     from receptionist.db.engine import async_session_factory
     async with async_session_factory() as session:
         result = await session.execute(
-            select(StaffSchedule).where(
+            select(StaffSchedule).join(Staff, Staff.id == StaffSchedule.staff_id).where(
                 StaffSchedule.staff_id == args.staff_id,
+                Staff.tenant_id == ctx.tenant_id,
                 StaffSchedule.is_active == True,
             ).order_by(StaffSchedule.day_of_week)
         )

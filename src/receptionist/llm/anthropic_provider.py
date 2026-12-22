@@ -3,15 +3,19 @@ from typing import Any
 from pydantic import BaseModel
 
 from receptionist.config import get_settings
-from receptionist.llm.base import BaseLLMProvider
+from receptionist.llm.base import REQUEST_TIMEOUT_SECONDS, BaseLLMProvider
 
 _settings = get_settings()
 
 
 class AnthropicProvider(BaseLLMProvider):
+    """Claude provider. Current models reject `temperature`, so it is accepted but not sent."""
+
     def __init__(self):
         import anthropic
-        self.client = anthropic.AsyncAnthropic(api_key=_settings.anthropic_api_key)
+        self.client = anthropic.AsyncAnthropic(
+            api_key=_settings.anthropic_api_key, timeout=REQUEST_TIMEOUT_SECONDS, max_retries=1
+        )
         self.model = _settings.anthropic_model
 
     async def complete(
@@ -28,10 +32,9 @@ class AnthropicProvider(BaseLLMProvider):
             model=self.model,
             system=system_msg,
             messages=user_messages,
-            temperature=temperature,
             max_tokens=max_tokens,
         )
-        return response.content[0].text if response.content else ""
+        return "".join(block.text for block in response.content if block.type == "text")
 
     async def structured_complete(
         self,
@@ -40,16 +43,16 @@ class AnthropicProvider(BaseLLMProvider):
         temperature: float = 0.3,
         **kwargs: Any,
     ) -> BaseModel:
-        import json
         system_msg = next((m["content"] for m in messages if m["role"] == "system"), "")
         user_messages = [m for m in messages if m["role"] != "system"]
 
-        schema_json = json.dumps(schema.model_json_schema())
-        response = await self.client.messages.create(
+        response = await self.client.messages.parse(
             model=self.model,
-            system=f"{system_msg}\n\nRespond with JSON matching this schema: {schema_json}",
+            system=system_msg,
             messages=user_messages,
-            temperature=temperature,
-            max_tokens=1024,
+            output_format=schema,
+            max_tokens=4096,  # thinking tokens count towards this limit
         )
-        return schema.model_validate_json(response.content[0].text if response.content else "{}")
+        if response.parsed_output is None:
+            raise ValueError(f"No structured output (stop_reason={response.stop_reason})")
+        return response.parsed_output

@@ -1,4 +1,3 @@
-from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
 
 from receptionist.agent.nodes import (
@@ -69,8 +68,9 @@ def build_graph():
     graph.add_edge("save_conversation", "update_agent_state")
     graph.add_edge("update_agent_state", END)
 
-    checkpointer = MemorySaver()
-    return graph.compile(checkpointer=checkpointer)
+    # No checkpointer: load_session rebuilds the conversation from the database each
+    # turn, and an in-memory one would keep every conversation until restart.
+    return graph.compile()
 
 
 receptionist_graph = build_graph()
