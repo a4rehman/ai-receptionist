@@ -1,6 +1,5 @@
 from datetime import date, datetime, time, timedelta
 
-import pytz
 from sqlalchemy import select
 
 from receptionist.db.models import (
@@ -13,7 +12,9 @@ from receptionist.db.models import (
     StaffSchedule,
     StaffService,
 )
-from receptionist.utils.datetime_utils import minutes_to_time, time_to_minutes
+from receptionist.utils.datetime_utils import local_now, minutes_to_time, time_to_minutes
+
+MIN_LEAD_MINUTES = 30
 
 
 class AvailabilityService:
@@ -29,9 +30,20 @@ class AvailabilityService:
         timezone: str = "UTC",
         duration_minutes: int | None = None,
         buffer_minutes: int = 0,
+        max_horizon_days: int | None = None,
+        exclude_appointment_id: str | None = None,
     ) -> list[dict]:
+        """Open slots, in time order. Times are wall-clock times in `timezone`."""
+        now = local_now(timezone)
+        if target_date < now.date():
+            return []
+        if max_horizon_days is not None and target_date > now.date() + timedelta(days=max_horizon_days):
+            return []
+
         service_result = await self.session.execute(
-            select(Service).where(Service.id == service_id, Service.tenant_id == tenant_id)
+            select(Service).where(
+                Service.id == service_id, Service.tenant_id == tenant_id, Service.is_active == True
+            )
         )
         service = service_result.scalar_one_or_none()
         if not service:
@@ -39,33 +51,32 @@ class AvailabilityService:
 
         duration = duration_minutes or service.duration_minutes
 
+        # Only active staff who actually perform this service can be offered.
+        staff_query = (
+            select(Staff)
+            .join(StaffService, StaffService.staff_id == Staff.id)
+            .where(
+                StaffService.service_id == service_id,
+                Staff.tenant_id == tenant_id,
+                Staff.is_active == True,
+            )
+        )
         if staff_id:
-            staff_result = await self.session.execute(
-                select(Staff).where(Staff.id == staff_id, Staff.tenant_id == tenant_id)
-            )
-            staff = staff_result.scalar_one_or_none()
-            if not staff:
-                return []
-            staff_ids = [staff_id]
-        else:
-            staff_services_result = await self.session.execute(
-                select(StaffService.staff_id).where(StaffService.service_id == service_id)
-            )
-            staff_ids = [row[0] for row in staff_services_result.fetchall()]
-
-        if not staff_ids:
+            staff_query = staff_query.where(Staff.id == staff_id)
+        staff_names = {s.id: s.name for s in (await self.session.execute(staff_query)).scalars().all()}
+        if not staff_names:
             return []
 
         holiday_result = await self.session.execute(
-            select(Holiday).where(Holiday.tenant_id == tenant_id, Holiday.date == target_date.isoformat())
+            select(Holiday.id).where(Holiday.tenant_id == tenant_id, Holiday.date == target_date.isoformat())
         )
-        if holiday_result.scalar_one_or_none():
+        if holiday_result.scalars().first() is not None:
             return []
 
         day_of_week = target_date.weekday()
         schedule_result = await self.session.execute(
             select(StaffSchedule).where(
-                StaffSchedule.staff_id.in_(staff_ids),
+                StaffSchedule.staff_id.in_(staff_names),
                 StaffSchedule.day_of_week == day_of_week,
                 StaffSchedule.is_active == True,
             )
@@ -81,12 +92,12 @@ class AvailabilityService:
                 BusinessHours.is_closed == False,
             )
         )
-        biz_hours = business_hours_result.scalar_one_or_none()
+        biz_hours = business_hours_result.scalars().first()
         if not biz_hours:
             return []
 
-        tz = pytz.timezone(timezone)
-        now = datetime.now(tz)
+        busy = await self._busy_intervals(tenant_id, list(staff_names), target_date, exclude_appointment_id)
+        earliest = now + timedelta(minutes=MIN_LEAD_MINUTES)
         all_slots = []
 
         for schedule in schedules:
@@ -95,64 +106,49 @@ class AvailabilityService:
 
             current = slot_start
             while current + duration <= slot_end:
-                slot_time = minutes_to_time(current)
-                slot_end_time = minutes_to_time(current + duration)
-
-                if target_date == now.date():
-                    slot_dt = tz.localize(datetime.combine(target_date, time(current // 60, current % 60)))
-                    if slot_dt <= now + timedelta(minutes=30):
-                        current += duration + buffer_minutes
-                        continue
-
-                is_available = await self._check_slot_available(
-                    tenant_id, staff_ids, target_date, slot_time, slot_end_time, duration
+                slot_dt = datetime.combine(target_date, time(current // 60, current % 60))
+                # Each staff member's calendar is independent of their colleagues'.
+                is_free = all(
+                    current >= busy_end + buffer_minutes or current + duration + buffer_minutes <= busy_start
+                    for busy_start, busy_end in busy.get(schedule.staff_id, [])
                 )
-                if is_available:
-                    staff_result = await self.session.execute(
-                        select(Staff).where(Staff.id == schedule.staff_id)
-                    )
-                    staff = staff_result.scalar_one_or_none()
+                if slot_dt > earliest and is_free:
                     all_slots.append({
-                        "start_time": slot_time,
-                        "end_time": slot_end_time,
+                        "start_time": minutes_to_time(current),
+                        "end_time": minutes_to_time(current + duration),
                         "staff_id": schedule.staff_id,
-                        "staff_name": staff.name if staff else None,
+                        "staff_name": staff_names[schedule.staff_id],
                     })
-
                 current += duration + buffer_minutes
 
+        all_slots.sort(key=lambda s: (s["start_time"], s["staff_name"] or ""))
         return all_slots
 
-    async def _check_slot_available(
+    async def _busy_intervals(
         self,
         tenant_id: str,
         staff_ids: list[str],
         target_date: date,
-        start_time: str,
-        end_time: str,
-        duration: int,
-    ) -> bool:
+        exclude_appointment_id: str | None,
+    ) -> dict[str, list[tuple[int, int]]]:
+        """Booked (start, end) minutes from midnight on target_date, per staff member."""
         day_start = datetime.combine(target_date, time(0, 0))
-        day_end = datetime.combine(target_date, time(23, 59, 59))
-
-        result = await self.session.execute(
-            select(Appointment).where(
-                Appointment.tenant_id == tenant_id,
-                Appointment.staff_id.in_(staff_ids),
-                Appointment.status.notin_([AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW]),
-                Appointment.start_time < day_end,
-                Appointment.end_time > day_start,
-            )
+        day_end = day_start + timedelta(days=1)
+        query = select(Appointment.staff_id, Appointment.start_time, Appointment.end_time).where(
+            Appointment.tenant_id == tenant_id,
+            Appointment.staff_id.in_(staff_ids),
+            Appointment.status.notin_([AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW]),
+            Appointment.start_time < day_end,
+            Appointment.end_time > day_start,
         )
-        existing = result.scalars().all()
+        if exclude_appointment_id:
+            query = query.where(Appointment.id != exclude_appointment_id)
 
-        new_start = time_to_minutes(start_time)
-        new_end = time_to_minutes(end_time)
-
-        for apt in existing:
-            apt_start = apt.start_time.hour * 60 + apt.start_time.minute
-            apt_end = apt.end_time.hour * 60 + apt.end_time.minute
-            if new_start < apt_end and new_end > apt_start:
-                return False
-
-        return True
+        busy: dict[str, list[tuple[int, int]]] = {}
+        for staff_id, start, end in (await self.session.execute(query)).all():
+            start, end = start.replace(tzinfo=None), end.replace(tzinfo=None)
+            busy.setdefault(staff_id, []).append((
+                int((start - day_start).total_seconds() // 60),
+                int((end - day_start).total_seconds() // 60),
+            ))
+        return busy

@@ -89,7 +89,14 @@ def test_docs_and_health_open_without_key(client):
     assert client.get("/docs").status_code == 200
 
 
-def test_handoff_tenant_bound_to_key(client):
+@pytest.mark.asyncio
+async def test_handoff_tenant_bound_to_key(client, db_session):
+    from receptionist.db.models import Conversation
+
+    # A handoff must point at a real conversation (foreign key; SQLite does not enforce it).
+    db_session.add(Conversation(id="conv_x", tenant_id="clinic_001"))
+    await db_session.commit()
+
     r = client.post("/api/v1/handoff", headers={"X-API-Key": CLINIC_KEY},
                     json={"conversation_id": "conv_x", "reason": "test"})
     assert r.status_code == 200
@@ -98,3 +105,7 @@ def test_handoff_tenant_bound_to_key(client):
                     json={"tenant_id": "other_tenant", "conversation_id": "conv_x",
                           "reason": "test"})
     assert r.status_code == 403
+
+    r = client.post("/api/v1/handoff", headers={"X-API-Key": CLINIC_KEY},
+                    json={"conversation_id": "conv_missing", "reason": "test"})
+    assert r.status_code == 404

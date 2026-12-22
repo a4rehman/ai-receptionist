@@ -15,6 +15,7 @@ RUN pip install --no-cache-dir .
 COPY migrations ./migrations
 COPY alembic.ini .
 COPY certs ./certs
+COPY scripts ./scripts
 
 # Unprivileged runtime user; /app stays writable for sqlite in dev.
 RUN useradd --create-home --uid 10001 appuser \

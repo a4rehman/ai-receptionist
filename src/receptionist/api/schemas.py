@@ -3,14 +3,16 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from receptionist.db.models import HandoffPriority
+
 
 class ChatRequest(BaseModel):
     tenant_id: str | None = Field(None, description="Tenant identifier (derived from API key if omitted; must match it if provided)")
-    conversation_id: str | None = Field(None, description="Conversation ID (creates new if not provided)")
-    message: str = Field(..., description="User message")
-    channel: str = Field("web", description="Channel (web, whatsapp, sms, email)")
-    customer_id: str | None = Field(None, description="Known customer ID")
-    idempotency_key: str | None = Field(None, description="Optional idempotency key for safe retries")
+    conversation_id: str | None = Field(None, max_length=64, description="Conversation ID (creates new if not provided)")
+    message: str = Field(..., min_length=1, max_length=4000, description="User message")
+    channel: str = Field("web", max_length=32, description="Channel (web, whatsapp, sms, email)")
+    customer_id: str | None = Field(None, max_length=64, description="Known customer ID")
+    idempotency_key: str | None = Field(None, max_length=64, description="Optional idempotency key for safe retries")
 
 
 class ChatResponse(BaseModel):
@@ -72,8 +74,8 @@ class CustomerResponse(BaseModel):
 class HandoffRequest(BaseModel):
     tenant_id: str | None = None
     conversation_id: str
-    reason: str
-    priority: str = "medium"
+    reason: str = Field(..., min_length=1, max_length=255)
+    priority: HandoffPriority = HandoffPriority.MEDIUM
     customer_id: str | None = None
 
 
@@ -100,3 +102,15 @@ class AgentEventResponse(BaseModel):
     status: str | None = None
     duration_ms: int | None = None
     created_at: datetime
+
+
+class AnalyticsResponse(BaseModel):
+    period_days: int
+    total_conversations: int
+    total_appointments: int
+    cancelled_appointments: int
+    total_handoffs: int
+    total_agent_runs: int
+    tool_failures: int
+    escalation_rate: float
+    cancellation_rate: float

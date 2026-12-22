@@ -9,13 +9,13 @@ Usage:
 """
 
 import asyncio
-import ssl
 import sys
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from receptionist.config import get_settings
+from receptionist.db.connection import build_connect_args
 from receptionist.db.models import (
     FAQ,
     Base,
@@ -73,26 +73,11 @@ async def seed_faqs(session: AsyncSession, tenant_id: str) -> int:
 async def seed_database():
     settings = get_settings()
 
-    database_url = settings.database_url_async
-    if settings.tidb_host:
-        database_url = (
-            f"mysql+aiomysql://{settings.tidb_user}:{settings.tidb_password}"
-            f"@{settings.tidb_host}:{settings.tidb_port}/{settings.tidb_database}"
-        )
-
-    ssl_context = ssl.create_default_context(cafile=settings.tidb_ca_path or None)
-    if settings.tidb_ssl_mode == "preferred":
-        ssl_context.check_hostname = False
-        ssl_context.verify_mode = ssl.CERT_NONE
-
     engine = create_async_engine(
-        database_url,
+        settings.database_url_async,
         echo=False,
         pool_pre_ping=True,
-        connect_args={
-            "ssl": ssl_context,
-            "connect_timeout": 10,
-        },
+        connect_args=build_connect_args(settings),
     )
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 

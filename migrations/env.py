@@ -7,6 +7,7 @@ from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from receptionist.config import get_settings
+from receptionist.db.connection import build_connect_args
 from receptionist.db.models import Base
 
 _settings = get_settings()
@@ -37,18 +38,10 @@ def do_run_migrations(connection):
 
 
 async def run_async_migrations() -> None:
-    ssl_context = None
-    if _settings.tidb_ca_path:
-        import ssl
-        ssl_context = ssl.create_default_context(cafile=_settings.tidb_ca_path)
-        if _settings.tidb_ssl_mode == "preferred":
-            ssl_context.check_hostname = False
-            ssl_context.verify_mode = ssl.CERT_NONE
-
     connectable = create_async_engine(
         _settings.database_url_async,
         poolclass=pool.NullPool,
-        connect_args={"ssl": ssl_context} if ssl_context else {},
+        connect_args=build_connect_args(_settings),
     )
     async with connectable.connect() as connection:
         await connection.run_sync(do_run_migrations)

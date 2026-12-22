@@ -4,6 +4,8 @@ from sqlalchemy import select
 from receptionist.db.models import BusinessHours, Location, Tenant
 from receptionist.tools.registry import ToolContext, ToolResult, tool
 
+DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
 
 class GetBusinessInfoArgs(BaseModel):
     pass
@@ -27,6 +29,9 @@ async def get_business_info(args: GetBusinessInfoArgs, ctx: ToolContext) -> Tool
         tenant = result.scalar_one_or_none()
         if not tenant:
             return ToolResult(success=False, error="Tenant not found")
+        hours = (await session.execute(
+            select(BusinessHours).where(BusinessHours.tenant_id == ctx.tenant_id).order_by(BusinessHours.day_of_week)
+        )).scalars().all()
         return ToolResult(success=True, data={
             "business_name": tenant.business_name,
             "business_type": tenant.business_type.value if tenant.business_type else None,
@@ -36,6 +41,10 @@ async def get_business_info(args: GetBusinessInfoArgs, ctx: ToolContext) -> Tool
             "address": tenant.address,
             "timezone": tenant.timezone,
             "currency": tenant.currency,
+            "hours": [
+                {"day": DAYS[h.day_of_week], "start_time": h.start_time, "end_time": h.end_time}
+                for h in hours if not h.is_closed
+            ],
         })
 
 
@@ -47,10 +56,9 @@ async def get_business_hours(args: GetBusinessHoursArgs, ctx: ToolContext) -> To
             select(BusinessHours).where(BusinessHours.tenant_id == ctx.tenant_id).order_by(BusinessHours.day_of_week)
         )
         hours = result.scalars().all()
-        days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
         return ToolResult(success=True, data=[
             {
-                "day": days[h.day_of_week],
+                "day": DAYS[h.day_of_week],
                 "start_time": h.start_time,
                 "end_time": h.end_time,
                 "is_closed": h.is_closed,

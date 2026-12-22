@@ -3,6 +3,9 @@ from typing import Any
 
 from pydantic import BaseModel
 
+# A customer is waiting on the reply; past this the rule engine answers instead.
+REQUEST_TIMEOUT_SECONDS = 15.0
+
 
 class BaseLLMProvider(ABC):
     @abstractmethod

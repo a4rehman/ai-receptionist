@@ -65,7 +65,8 @@ class AnalyticsService:
                 AgentEvent.run_id.in_(
                     select(AgentRun.id).where(AgentRun.tenant_id == tenant_id)
                 ),
-                AgentEvent.event_type == "TOOL_FAILED",
+                AgentEvent.event_type == "tool_executed",
+                AgentEvent.status == "failed",
                 AgentEvent.created_at >= since,
             )
         )

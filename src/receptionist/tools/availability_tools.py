@@ -29,5 +29,7 @@ async def get_availability(args: GetAvailabilityArgs, ctx: ToolContext) -> ToolR
             target_date=target_date,
             staff_id=args.staff_id,
             timezone=args.timezone,
+            buffer_minutes=ctx.business_rules.get("buffer_minutes", 0),
+            max_horizon_days=ctx.business_rules.get("max_booking_horizon_days"),
         )
         return ToolResult(success=True, data=slots)

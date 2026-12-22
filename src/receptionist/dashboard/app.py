@@ -77,18 +77,18 @@ tenant_id = st.sidebar.text_input("Tenant ID", value="clinic_001")
 
 if page == "Dashboard":
     st.title("Dashboard")
-    col1, col2, col3, col4 = st.columns(4)
-    with col1:
-        st.metric("Total Conversations", "0")
-    with col2:
-        st.metric("Appointments Booked", "0")
-    with col3:
-        st.metric("Human Handoffs", "0")
-    with col4:
-        st.metric("Tool Failures", "0")
-
-    st.subheader("Recent Activity")
-    st.info("Connect to the API to see live data.")
+    metrics = api_get("/analytics", tenant=tenant_id) or {}
+    st.caption("Last 30 days")
+    columns = st.columns(4)
+    for column, (label, key) in zip(columns, [
+        ("Total Conversations", "total_conversations"),
+        ("Appointments Booked", "total_appointments"),
+        ("Human Handoffs", "total_handoffs"),
+        ("Tool Failures", "tool_failures"),
+    ], strict=True):
+        with column:
+            # A dash means the API gave no answer, which is different from zero.
+            st.metric(label, metrics.get(key, "-"))
 
 elif page == "Live Agent Runs":
     st.title("Live Agent Runs")

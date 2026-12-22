@@ -6,6 +6,8 @@ from sqlalchemy import select
 
 from receptionist.db.models import Appointment, AppointmentStatus
 from receptionist.services.notification import NotificationService
+from receptionist.services.tenant_config import load_tenant_config
+from receptionist.utils.datetime_utils import convert_to_utc, local_now
 
 
 class ReminderService:
@@ -26,8 +28,11 @@ class ReminderService:
 
         async with self.session_factory() as session:
             self.notification_service = NotificationService(session)
+            # Appointment times are stored as wall-clock time in the tenant's timezone.
+            tenant = await load_tenant_config(session, appointment.tenant_id)
+            starts_at = convert_to_utc(appointment.start_time.replace(tzinfo=None), tenant.timezone)
             for hours in reminder_hours:
-                reminder_time = appointment.start_time - timedelta(hours=hours)
+                reminder_time = starts_at - timedelta(hours=hours)
                 if reminder_time > datetime.now(UTC):
                     self.scheduler.add_job(
                         self._send_reminder,
@@ -60,11 +65,12 @@ class ReminderService:
 
     async def get_pending_reminders(self, tenant_id: str):
         async with self.session_factory() as session:
+            tenant = await load_tenant_config(session, tenant_id)
             result = await session.execute(
                 select(Appointment).where(
                     Appointment.tenant_id == tenant_id,
                     Appointment.status == AppointmentStatus.CONFIRMED,
-                    Appointment.start_time > datetime.now(UTC),
+                    Appointment.start_time > local_now(tenant.timezone),
                 ).order_by(Appointment.start_time)
             )
             return result.scalars().all()

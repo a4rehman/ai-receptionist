@@ -1,6 +1,10 @@
 from functools import lru_cache
+from urllib.parse import quote_plus
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_SECRET_KEY = "dev-secret-change-me"
+DEFAULT_DATABASE_URL = "sqlite+aiosqlite:///./dev.db"
 
 
 class Settings(BaseSettings):
@@ -8,7 +12,7 @@ class Settings(BaseSettings):
 
     app_env: str = "development"
     dry_run: bool = True
-    secret_key: str = "dev-secret-change-me"
+    secret_key: str = DEFAULT_SECRET_KEY
 
     tidb_host: str = ""
     tidb_port: int = 4000
@@ -18,13 +22,13 @@ class Settings(BaseSettings):
     tidb_ssl_mode: str = "preferred"
     tidb_ca_path: str = ""
 
-    database_url: str = "sqlite+aiosqlite:///./dev.db"
+    database_url: str = DEFAULT_DATABASE_URL
 
     llm_provider: str = "mock"
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
     anthropic_api_key: str = ""
-    anthropic_model: str = "claude-sonnet-4-20250514"
+    anthropic_model: str = "claude-haiku-5-5"
     azure_openai_endpoint: str = ""
     azure_openai_api_key: str = ""
     azure_openai_deployment: str = ""
@@ -78,10 +82,11 @@ class Settings(BaseSettings):
     def database_url_async(self) -> str:
         if self.tidb_host:
             return (
-                f"mysql+aiomysql://{self.tidb_user}:{self.tidb_password}"
+                f"mysql+aiomysql://{quote_plus(self.tidb_user)}:{quote_plus(self.tidb_password)}"
                 f"@{self.tidb_host}:{self.tidb_port}/{self.tidb_database}"
             )
-        return self.database_url
+        # An empty DATABASE_URL= line in .env means "not set".
+        return self.database_url or DEFAULT_DATABASE_URL
 
 
 @lru_cache

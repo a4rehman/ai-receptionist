@@ -15,6 +15,7 @@ from receptionist.db.models import (
     NotificationChannel,
     NotificationStatus,
 )
+from receptionist.utils.pii import redact_pii
 
 logger = structlog.get_logger()
 
@@ -48,8 +49,8 @@ class EmailProvider(BaseNotificationProvider):
             logger.info(
                 "notification_dry_run",
                 channel=self.channel,
-                recipient=recipient,
-                preview=content[:100],
+                recipient=redact_pii(recipient),
+                preview=redact_pii(content[:100]),
             )
             return True
         if not self.configured:
@@ -81,6 +82,10 @@ class EmailProvider(BaseNotificationProvider):
                 server.ehlo()
             except smtplib.SMTPNotSupportedError:
                 logger.warning("smtp_starttls_unsupported", host=host)
+                if settings.smtp_user:
+                    raise RuntimeError(
+                        "SMTP server does not support TLS; refusing to send the password unencrypted"
+                    ) from None
             if settings.smtp_user:
                 server.login(settings.smtp_user, settings.smtp_password)
             server.send_message(message)
@@ -104,8 +109,8 @@ class SMSProvider(BaseNotificationProvider):
             logger.info(
                 "notification_dry_run",
                 channel=self.channel,
-                recipient=recipient,
-                preview=content[:100],
+                recipient=redact_pii(recipient),
+                preview=redact_pii(content[:100]),
             )
             return True
         if not self.configured:
@@ -144,8 +149,8 @@ class WhatsAppProvider(BaseNotificationProvider):
             logger.info(
                 "notification_dry_run",
                 channel=self.channel,
-                recipient=recipient,
-                preview=content[:100],
+                recipient=redact_pii(recipient),
+                preview=redact_pii(content[:100]),
             )
             return True
         if not self.configured:
@@ -219,9 +224,9 @@ class NotificationService:
             except Exception as e:  # noqa: BLE001 - record failure, never raise into caller
                 logger.error(
                     "notification_send_failed",
-                    channel=str(channel),
-                    recipient=recipient,
-                    error=str(e),
+                    channel=channel.value,
+                    recipient=redact_pii(recipient),
+                    error=redact_pii(str(e)),
                 )
                 notification.status = NotificationStatus.FAILED
                 notification.error = str(e)
@@ -282,3 +287,16 @@ class NotificationService:
                 customer_id=appointment.customer_id,
                 subject="Your appointment has been cancelled",
             )
+
+
+async def notify_safely(session, method: str, appointment: Appointment, customer_email: str | None) -> None:
+    """Send an appointment notice after the change is committed.
+
+    The appointment is already saved, so a failure here is logged and never
+    reported to the customer as a failed booking or cancellation.
+    """
+    try:
+        await getattr(NotificationService(session), method)(appointment, customer_email)
+    except Exception:
+        await session.rollback()
+        logger.exception("appointment_notification_failed", method=method)

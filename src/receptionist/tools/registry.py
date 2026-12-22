@@ -15,13 +15,14 @@ READ_PERMISSIONS = {"read"}
 
 
 class ToolContext:
-    def __init__(self, tenant_id: str, conversation_id: str, customer_id: str | None = None, db_session: Any = None, enabled_tools: list[str] | None = None, run_id: str | None = None):
+    def __init__(self, tenant_id: str, conversation_id: str, customer_id: str | None = None, db_session: Any = None, enabled_tools: list[str] | None = None, run_id: str | None = None, business_rules: dict[str, int] | None = None):
         self.tenant_id = tenant_id
         self.conversation_id = conversation_id
         self.customer_id = customer_id
         self.db_session = db_session
         self.enabled_tools = enabled_tools or []
         self.run_id = run_id
+        self.business_rules = business_rules or {}
 
     async def get_session(self):
         if self.db_session is not None:

@@ -8,43 +8,94 @@ DAY_MAP = {
     "friday": 4, "saturday": 5, "sunday": 6,
 }
 
+MONTH_MAP = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_MONTH = (
+    r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|"
+    r"aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+)
+_MONTH_DAY = re.compile(rf"\b{_MONTH}\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s+(\d{{4}}))?")
+_DAY_MONTH = re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{_MONTH}\b(?:,?\s+(\d{{4}}))?")
+
+
+def is_valid_timezone(tz: str) -> bool:
+    try:
+        pytz.timezone(tz)
+    except (pytz.UnknownTimeZoneError, AttributeError):
+        return False
+    return True
+
+
+def local_now(tz: str = "UTC") -> datetime:
+    """Current wall-clock time in `tz`, naive like the stored appointment times."""
+    return datetime.now(pytz.timezone(tz)).replace(tzinfo=None)
+
+
+def _build_date(year: int | None, month: int, day: int, today: date) -> date | None:
+    try:
+        if year is not None:
+            return date(year + 2000 if year < 100 else year, month, day)
+        candidate = date(today.year, month, day)
+        # Without a year, people mean the next occurrence, not one already gone.
+        return candidate if candidate >= today else date(today.year + 1, month, day)
+    except ValueError:
+        return None
+
 
 def parse_relative_date(text: str, tz: str = "UTC") -> date | None:
     text_lower = text.lower().strip()
-    today = date.today()  # noqa: DTZ011 - server-local date; tenant tz not threaded through yet
+    today = local_now(tz).date()
 
-    if "today" in text_lower:
-        return today
-    if "tomorrow" in text_lower:
-        return today + timedelta(days=1)
-    if "day after tomorrow" in text_lower:
+    iso = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", text_lower)
+    if iso:
+        return _build_date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)), today)
+
+    if re.search(r"\bday after tomorrow\b", text_lower):
         return today + timedelta(days=2)
+    if re.search(r"\btoday\b", text_lower):
+        return today
+    if re.search(r"\btomorrow\b", text_lower):
+        return today + timedelta(days=1)
+
+    match = _MONTH_DAY.search(text_lower)
+    if match:
+        year = int(match.group(3)) if match.group(3) else None
+        return _build_date(year, MONTH_MAP[match.group(1)[:3]], int(match.group(2)), today)
+    match = _DAY_MONTH.search(text_lower)
+    if match:
+        year = int(match.group(3)) if match.group(3) else None
+        return _build_date(year, MONTH_MAP[match.group(2)[:3]], int(match.group(1)), today)
+
+    # DD/MM[/YYYY], or DD-MM-YYYY. A bare "2-3" is more likely a time range.
+    match = (
+        re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{4}|\d{2}))?\b", text_lower)
+        or re.search(r"\b(\d{1,2})-(\d{1,2})-(\d{4}|\d{2})\b", text_lower)
+    )
+    if match:
+        day, month = int(match.group(1)), int(match.group(2))
+        if month > 12 >= day:  # can only be MM/DD
+            day, month = month, day
+        return _build_date(int(match.group(3)) if match.group(3) else None, month, day, today)
 
     for day_name, day_num in DAY_MAP.items():
-        if day_name in text_lower:
+        if re.search(rf"\b{day_name}\b", text_lower):
             days_ahead = (day_num - today.weekday()) % 7
             if days_ahead == 0:
                 days_ahead = 7
-            if "next" in text_lower:
+            if re.search(r"\bnext\b", text_lower):
                 days_ahead += 7
             return today + timedelta(days=days_ahead)
-
-    date_match = re.search(r"(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?", text_lower)
-    if date_match:
-        day, month = int(date_match.group(1)), int(date_match.group(2))
-        year = int(date_match.group(3)) if date_match.group(3) else today.year
-        if year < 100:
-            year += 2000
-        try:
-            return date(year, month, day)
-        except ValueError:
-            return None
 
     return None
 
 
 def parse_time_of_day(text: str) -> str | None:
     text_lower = text.lower().strip()
+    text_lower = re.sub(r"(?<![a-z])([ap])\.\s?m\b\.?", r"\1m", text_lower)
+    # "Good morning, ..." is a greeting, not a requested time.
+    text_lower = re.sub(r"\bgood (morning|afternoon|evening)\b", " ", text_lower)
 
     hhmm = re.search(r"\b(\d{1,2}):(\d{2})\s*(am|pm)?\b", text_lower)
     if hhmm:
@@ -71,13 +122,15 @@ def parse_time_of_day(text: str) -> str | None:
         if 0 <= hour <= 23:
             return f"{hour:02d}:00"
 
+    if "midnight" in text_lower:
+        return "00:00"
     if "morning" in text_lower:
         return "09:00"
     if "afternoon" in text_lower:
         return "14:00"
     if "evening" in text_lower:
         return "18:00"
-    if "noon" in text_lower:
+    if re.search(r"\b(noon|midday)\b", text_lower):
         return "12:00"
 
     return None
